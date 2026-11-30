@@ -101,7 +101,7 @@ export default function ImageDropZone({
             {uploading ? 'Uploading photo...' : 'Drop photo here or click to choose'}
           </div>
           <p className="text-[11px] text-[#93A69C] mt-0.5 truncate">
-            {value ? `Selected: ${value}` : 'JPG, PNG or WebP (max 5 MB)'}
+            {value ? `Selected: ${value}` : 'JPG, PNG or WebP (max 4 MB)'}
           </p>
         </div>
       </div>

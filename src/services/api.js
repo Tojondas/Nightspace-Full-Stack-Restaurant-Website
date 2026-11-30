@@ -473,8 +473,8 @@ export async function uploadAdminImage(file) {
   if (!ext) {
     throw new Error('Only JPG, PNG, WebP, and GIF images are supported.');
   }
-  if (file.size > 5 * 1024 * 1024) {
-    throw new Error('Image must be 5 MB or smaller.');
+  if (file.size > 4 * 1024 * 1024) {
+    throw new Error('Image must be 4 MB or smaller.');
   }
 
   const cleanBase =
@@ -483,10 +483,10 @@ export async function uploadAdminImage(file) {
       .toLowerCase()
       .replace(/[^a-z0-9-]+/g, '-')
       .replace(/(^-|-$)/g, '')
-      .slice(0, 40) || 'photo';
+      .slice(0, 32) || 'photo';
   const fileName = `${Date.now()}-${cleanBase}.${ext}`;
 
-  // 1. Try Supabase Storage bucket ('nightspace-media') first so cloud hosting works automatically
+  // 1. Try Supabase Storage bucket ('nightspace-media') if configured
   try {
     const { error: uploadError } = await supabase.storage
       .from('nightspace-media')
@@ -499,37 +499,27 @@ export async function uploadAdminImage(file) {
       }
     }
   } catch {
-    // Fall through cleanly to authenticated dev upload middleware if bucket isn't created yet
+    // Fall through cleanly to Vercel Blob / Vite dev upload endpoint
   }
 
-  // 2. Fallback during local Vite dev: authenticated upload into /public/uploads/
-  if (import.meta.env.DEV) {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    const dataBase64 = await readFileAsBase64(file);
-    const resp = await fetch('/__admin-upload', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${session?.access_token || ''}`,
-      },
-      body: JSON.stringify({
-        fileName: file.name,
-        mimeType: file.type,
-        dataBase64,
-      }),
-    });
-    const resJson = await resp.json().catch(() => ({}));
-    if (!resp.ok || !resJson?.url) {
-      throw new Error(resJson?.message || 'Unable to upload photo.');
-    }
-    return { success: true, url: resJson.url, storage: 'local-dev' };
+  // 2. Upload via authenticated Vercel Blob (/api/admin-upload) or local Vite middleware
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+  const resp = await fetch('/api/admin-upload', {
+    method: 'POST',
+    headers: {
+      'Content-Type': file.type,
+      'X-File-Name': encodeURIComponent(file.name || fileName),
+      Authorization: `Bearer ${session?.access_token || ''}`,
+    },
+    body: file,
+  });
+  const resJson = await resp.json().catch(() => ({}));
+  if (!resp.ok || !resJson?.url) {
+    throw new Error(resJson?.message || 'Unable to upload photo.');
   }
-
-  throw new Error(
-    'Supabase Storage bucket "nightspace-media" is not configured yet. Run supabase/storage_migration.sql in your Supabase SQL Editor.'
-  );
+  return { success: true, url: resJson.url, storage: resJson.storage || 'vercel-blob' };
 }
 
 export async function adminCreateGalleryItem(item) {

@@ -68,7 +68,7 @@ function nightspaceAdminMediaPlugin(env) {
   return {
     name: 'nightspace-admin-dev-upload',
     configureServer(server) {
-      server.middlewares.use('/__admin-upload', async (req, res) => {
+      const handleAdminUploadReq = async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
         if (req.method !== 'POST') {
           res.statusCode = 405;
@@ -84,28 +84,40 @@ function nightspaceAdminMediaPlugin(env) {
             return;
           }
 
-          let raw = '';
+          const chunks = [];
           let totalBytes = 0;
           const MAX_BYTES = 8 * 1024 * 1024;
           for await (const chunk of req) {
             totalBytes += chunk.length;
             if (totalBytes > MAX_BYTES) {
               res.statusCode = 413;
-              res.end(JSON.stringify({ success: false, message: 'Uploaded image exceeds 5 MB limit.' }));
+              res.end(JSON.stringify({ success: false, message: 'Uploaded image exceeds 4 MB limit.' }));
               return;
             }
-            raw += chunk;
+            chunks.push(chunk);
           }
 
-          const body = JSON.parse(raw || '{}');
-          const ext = ALLOWED_MIME[body.mimeType];
-          if (!ext || typeof body.dataBase64 !== 'string') {
+          const rawBuf = Buffer.concat(chunks);
+          const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+          let mimeType = contentType;
+          let origName = decodeURIComponent(String(req.headers['x-file-name'] || 'photo'));
+          let fileBuffer = rawBuf;
+
+          if (contentType === 'application/json') {
+            const body = JSON.parse(rawBuf.toString('utf8') || '{}');
+            mimeType = String(body.mimeType || '').toLowerCase();
+            origName = String(body.fileName || 'photo');
+            fileBuffer = Buffer.from(String(body.dataBase64 || ''), 'base64');
+          }
+
+          const ext = ALLOWED_MIME[mimeType];
+          if (!ext || !fileBuffer?.length) {
             res.statusCode = 400;
             res.end(JSON.stringify({ success: false, message: 'Invalid image format (JPG, PNG, WebP, GIF only).' }));
             return;
           }
 
-          const baseName = String(body.fileName || 'photo')
+          const baseName = origName
             .replace(/\.[^.]+$/, '')
             .toLowerCase()
             .replace(/[^a-z0-9-]+/g, '-')
@@ -115,15 +127,18 @@ function nightspaceAdminMediaPlugin(env) {
           const outName = `${Date.now()}-${baseName}.${ext}`;
           const uploadsDir = path.resolve(process.cwd(), 'public', 'uploads');
           fs.mkdirSync(uploadsDir, { recursive: true });
-          fs.writeFileSync(path.join(uploadsDir, outName), Buffer.from(body.dataBase64, 'base64'));
+          fs.writeFileSync(path.join(uploadsDir, outName), fileBuffer);
 
           res.statusCode = 200;
-          res.end(JSON.stringify({ success: true, url: `/uploads/${outName}` }));
+          res.end(JSON.stringify({ success: true, url: `/uploads/${outName}`, storage: 'local-dev' }));
         } catch (err) {
           res.statusCode = 500;
           res.end(JSON.stringify({ success: false, message: err.message || 'Upload failed.' }));
         }
-      });
+      };
+
+      server.middlewares.use('/__admin-upload', handleAdminUploadReq);
+      server.middlewares.use('/api/admin-upload', handleAdminUploadReq);
 
       const handleAdminEmailReq = async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
