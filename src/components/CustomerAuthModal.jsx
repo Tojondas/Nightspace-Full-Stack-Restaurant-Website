@@ -12,7 +12,11 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { customerSendPhoneOtp, customerVerifyPhoneOtp } from '../services/api';
+import {
+  customerSendPhoneOtp,
+  customerVerifyPhoneOtp,
+  getRememberedProfileByPhone,
+} from '../services/api';
 
 const INPUT_CLASS =
   'w-full px-4 py-3 rounded-xl bg-[#040605]/95 border border-[#184A39]/70 text-sm text-[#F6F3EB] placeholder-[#B8C2BC]/45 focus:outline-none focus:border-[#D8AA54] transition-colors';
@@ -31,6 +35,7 @@ export default function CustomerAuthModal({
   const [step, setStep] = useState('send'); // 'send' | 'verify'
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState(null);
+  const [otpToken, setOtpToken] = useState('');
   const [form, setForm] = useState({
     fullName: '',
     phone: '',
@@ -43,8 +48,19 @@ export default function CustomerAuthModal({
       setMode(initialMode === 'signup' ? 'signup' : 'login');
       setStep('send');
       setNotice(null);
+      setOtpToken('');
     }
   }, [open, initialMode]);
+
+  const handlePhoneChange = (nextPhone) => {
+    const remembered = getRememberedProfileByPhone(nextPhone);
+    setForm((prev) => ({
+      ...prev,
+      phone: nextPhone,
+      email: remembered?.email && !prev.email ? remembered.email : prev.email,
+      fullName: remembered?.fullName && !prev.fullName ? remembered.fullName : prev.fullName,
+    }));
+  };
 
   const handleSendOtp = async (e) => {
     e.preventDefault();
@@ -57,19 +73,11 @@ export default function CustomerAuthModal({
         fullName: form.fullName,
         email: form.email,
       });
+      setOtpToken(res.otpToken || '');
       setStep('verify');
       setNotice({ type: 'success', text: res.message });
     } catch (err) {
-      if (err?.code === 'ACCOUNT_NOT_FOUND') {
-        setMode('signup');
-        setStep('send');
-        setNotice({
-          type: 'error',
-          text: 'No account found for this phone number. Enter your name & email below to create your account.',
-        });
-      } else {
-        setNotice({ type: 'error', text: err.message });
-      }
+      setNotice({ type: 'error', text: err.message });
     } finally {
       setLoading(false);
     }
@@ -85,8 +93,10 @@ export default function CustomerAuthModal({
         otp: form.otp,
         fullName: form.fullName,
         email: form.email,
+        otpToken,
       });
       setStep('send');
+      setOtpToken('');
       setForm({ fullName: '', phone: '', email: '', otp: '' });
       setNotice(null);
       if (onSuccess) await onSuccess(res.customer);
@@ -304,30 +314,28 @@ export default function CustomerAuthModal({
                             required
                             placeholder="+919007773712"
                             value={form.phone}
-                            onChange={(e) => setForm({ ...form, phone: e.target.value })}
+                            onChange={(e) => handlePhoneChange(e.target.value)}
                             className={`${INPUT_CLASS} pl-10`}
                           />
                         </div>
                       </div>
 
-                      {mode === 'signup' && (
-                        <div>
-                          <label className="block text-[10px] uppercase tracking-widest text-[#B8C2BC] mb-1">
-                            Email Address (for OTP &amp; Booking Updates) *
-                          </label>
-                          <div className="relative">
-                            <Mail className="w-4 h-4 text-[#D8AA54]/70 absolute left-3.5 top-3.5" />
-                            <input
-                              type="email"
-                              required
-                              placeholder="you@gmail.com"
-                              value={form.email}
-                              onChange={(e) => setForm({ ...form, email: e.target.value })}
-                              className={`${INPUT_CLASS} pl-10`}
-                            />
-                          </div>
+                      <div>
+                        <label className="block text-[10px] uppercase tracking-widest text-[#B8C2BC] mb-1">
+                          Email Address (for 6-Digit OTP) *
+                        </label>
+                        <div className="relative">
+                          <Mail className="w-4 h-4 text-[#D8AA54]/70 absolute left-3.5 top-3.5" />
+                          <input
+                            type="email"
+                            required
+                            placeholder="you@gmail.com"
+                            value={form.email}
+                            onChange={(e) => setForm({ ...form, email: e.target.value })}
+                            className={`${INPUT_CLASS} pl-10`}
+                          />
                         </div>
-                      )}
+                      </div>
 
                       <button
                         type="submit"

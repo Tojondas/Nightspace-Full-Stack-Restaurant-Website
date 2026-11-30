@@ -12,6 +12,11 @@ import {
   verifyCustomerToken,
   verifyDevOtp,
 } from './server/customerService.js';
+import {
+  createOtpChallenge,
+  verifyGuestSessionToken,
+  verifyOtpChallenge,
+} from './server/statelessOtp.js';
 
 const ALLOWED_MIME = {
   'image/jpeg': 'jpg',
@@ -120,7 +125,7 @@ function nightspaceAdminMediaPlugin(env) {
         }
       });
 
-      server.middlewares.use('/__admin-send-email', async (req, res) => {
+      const handleAdminEmailReq = async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
         if (req.method !== 'POST') {
           res.statusCode = 405;
@@ -144,7 +149,6 @@ function nightspaceAdminMediaPlugin(env) {
           const activeUrl = freshEnv.VITE_SUPABASE_URL || supabaseUrl;
           const activeKey = freshEnv.VITE_SUPABASE_PUBLISHABLE_KEY || freshEnv.VITE_SUPABASE_ANON_KEY || supabaseKey;
 
-          // Fetch authoritative booking details dynamically from Supabase database when reservationId is passed
           let enrichedPayload = { ...body };
           if (body.kind !== 'enquiry' && body.reservationId && activeUrl && activeKey && req.headers.authorization) {
             try {
@@ -173,7 +177,7 @@ function nightspaceAdminMediaPlugin(env) {
                 }
               }
             } catch {
-              // Fall back gracefully to payload fields if DB record was removed
+              // Fall back gracefully
             }
           }
 
@@ -196,6 +200,90 @@ function nightspaceAdminMediaPlugin(env) {
           res.statusCode = 500;
           res.end(JSON.stringify({ sent: false, configured: true, message: err.message || 'Email failed.' }));
         }
+      };
+
+      server.middlewares.use('/__admin-send-email', handleAdminEmailReq);
+      server.middlewares.use('/api/admin-send-email', handleAdminEmailReq);
+
+      server.middlewares.use('/api/customer-otp/send', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.method !== 'POST') {
+          res.statusCode = 405;
+          res.end(JSON.stringify({ success: false, message: 'Method not allowed.' }));
+          return;
+        }
+        try {
+          let raw = '';
+          for await (const chunk of req) raw += chunk;
+          const body = JSON.parse(raw || '{}');
+          const freshEnv = { ...env, ...loadEnv('development', process.cwd(), '') };
+          const challenge = createOtpChallenge(body, freshEnv);
+          const mailOut = await dispatchOtpEmail(freshEnv, {
+            toEmail: challenge.email,
+            guestName: challenge.fullName,
+            phone: challenge.phone,
+            code: challenge.code,
+            mode: body.mode || 'signup',
+          });
+          if (!mailOut.sent) {
+            res.statusCode = 500;
+            res.end(JSON.stringify({ success: false, message: mailOut.message || 'Could not send OTP email.' }));
+            return;
+          }
+          console.log(`[NIGHTSPACE OTP] Sent 6-digit OTP via ${mailOut.provider} to ${challenge.maskedEmail} (${challenge.phone})`);
+          res.statusCode = 200;
+          res.end(
+            JSON.stringify({
+              success: true,
+              phone: challenge.phone,
+              maskedEmail: challenge.maskedEmail,
+              otpToken: challenge.otpToken,
+              expiresInSeconds: challenge.expiresInSeconds,
+              delivery: 'email',
+              message: `Verification OTP sent to ${challenge.maskedEmail}. Please check your inbox.`,
+            })
+          );
+        } catch (err) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ success: false, message: err.message || 'Could not send OTP.' }));
+        }
+      });
+
+      server.middlewares.use('/api/customer-otp/verify', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.method !== 'POST') {
+          res.statusCode = 405;
+          res.end(JSON.stringify({ success: false, message: 'Method not allowed.' }));
+          return;
+        }
+        try {
+          let raw = '';
+          for await (const chunk of req) raw += chunk;
+          const body = JSON.parse(raw || '{}');
+          const freshEnv = { ...env, ...loadEnv('development', process.cwd(), '') };
+          const out = verifyOtpChallenge(body, freshEnv);
+          res.statusCode = 200;
+          res.end(JSON.stringify(out));
+        } catch (err) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ success: false, message: err.message || 'OTP verification failed.' }));
+        }
+      });
+
+      server.middlewares.use('/api/customer-session', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        const auth = req.headers.authorization || '';
+        const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+        const freshEnv = { ...env, ...loadEnv('development', process.cwd(), '') };
+        const customer = verifyGuestSessionToken(token, freshEnv);
+        if (!customer) {
+          res.statusCode = 200;
+          res.end(JSON.stringify({ authenticated: false, customer: null, bookings: [] }));
+          return;
+        }
+        const bookings = getCustomerBookingsByPhone(customer.phone);
+        res.statusCode = 200;
+        res.end(JSON.stringify({ authenticated: true, customer, bookings }));
       });
 
       server.middlewares.use('/__customer-otp/send', async (req, res) => {

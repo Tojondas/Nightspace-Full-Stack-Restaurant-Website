@@ -113,16 +113,23 @@ export async function submitReservation(payload) {
 
   // Best-effort link to signed-in guest account booking history
   try {
-    const token = typeof window !== 'undefined' ? window.localStorage.getItem('nightspace_guest_token') : null;
-    if (token && import.meta.env.DEV) {
-      await fetch('/__customer-bookings', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify(row),
-      });
+    if (typeof window !== 'undefined') {
+      const norm = normalizePhoneNumber(row.phone);
+      const localKey = 'nightspace_guest_bookings';
+      const existing = JSON.parse(window.localStorage.getItem(localKey) || '[]');
+      const next = [{ ...row, id: `local_${Date.now()}`, phone: norm, created_at: new Date().toISOString() }, ...existing].slice(0, 30);
+      window.localStorage.setItem(localKey, JSON.stringify(next));
+      const token = window.localStorage.getItem('nightspace_guest_token');
+      if (token && import.meta.env.DEV) {
+        await fetch('/__customer-bookings', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(row),
+        });
+      }
     }
   } catch {
     // Non-blocking
@@ -649,44 +656,44 @@ export async function adminSendGuestNotification(payload) {
     return { sent: false, configured: true, message: 'Guest record does not have a valid email address.', mailtoUrl };
   }
 
-  // 1. In Vite local dev, send directly through the authenticated local SMTP mailer (.env Gmail/Resend)
-  if (import.meta.env.DEV) {
-    try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      const resp = await fetch('/__admin-send-email', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${session?.access_token || ''}`,
-        },
-        body: JSON.stringify(normalizedPayload),
-      });
-      if (resp.status !== 404) {
-        const out = await resp.json().catch(() => ({}));
-        if (out?.sent) {
-          return {
-            sent: true,
-            configured: true,
-            provider: out.provider || 'gmail-smtp',
-            message: `Email sent to ${toEmail}.`,
-            mailtoUrl,
-          };
-        }
+  // 1. Try authenticated Vercel Serverless / Vite SMTP mailer (/api/admin-send-email)
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    const resp = await fetch('/api/admin-send-email', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session?.access_token || ''}`,
+      },
+      body: JSON.stringify(normalizedPayload),
+    });
+    if (resp.status !== 404) {
+      const out = await resp.json().catch(() => ({}));
+      if (out?.sent) {
         return {
-          sent: false,
-          configured: out?.configured !== false,
-          message: out?.message || 'Automatic email delivery failed on dev server.',
+          sent: true,
+          configured: true,
+          provider: out.provider || 'gmail-smtp',
+          message: `Email sent to ${toEmail}.`,
           mailtoUrl,
         };
       }
-    } catch (devErr) {
-      // Fall through cleanly if dev middleware is unavailable
+      if (out?.configured) {
+        return {
+          sent: false,
+          configured: true,
+          message: out?.message || 'Automatic email delivery failed on server.',
+          mailtoUrl,
+        };
+      }
     }
+  } catch {
+    // Fall through cleanly to Edge Function fallback
   }
 
-  // 2. Production (or dev fallback): invoke deployed Supabase Edge Function
+  // 2. Fallback: invoke deployed Supabase Edge Function (if Resend secret is configured there)
   try {
     const { data, error } = await supabase.functions.invoke('send-reservation-email', {
       body: normalizedPayload,
@@ -721,6 +728,8 @@ export async function adminSendGuestNotification(payload) {
 // ======================================================
 
 const GUEST_TOKEN_KEY = 'nightspace_guest_token';
+const GUEST_OTP_CHALLENGE_KEY = 'nightspace_otp_challenge';
+const KNOWN_PROFILES_KEY = 'nightspace_known_profiles';
 
 export function normalizePhoneNumber(phone) {
   const cleaned = String(phone || '').replace(/[^\d+]/g, '');
@@ -728,150 +737,128 @@ export function normalizePhoneNumber(phone) {
   return cleaned.startsWith('+') ? cleaned : `+${cleaned}`;
 }
 
+export function getRememberedProfileByPhone(phone) {
+  if (typeof window === 'undefined') return null;
+  try {
+    const norm = normalizePhoneNumber(phone);
+    if (!norm) return null;
+    const map = JSON.parse(window.localStorage.getItem(KNOWN_PROFILES_KEY) || '{}');
+    return map[norm] || null;
+  } catch {
+    return null;
+  }
+}
+
+function rememberProfile(customer) {
+  if (typeof window === 'undefined' || !customer?.phone) return;
+  try {
+    const norm = normalizePhoneNumber(customer.phone);
+    const map = JSON.parse(window.localStorage.getItem(KNOWN_PROFILES_KEY) || '{}');
+    map[norm] = {
+      fullName: customer.full_name || '',
+      email: customer.email || '',
+    };
+    window.localStorage.setItem(KNOWN_PROFILES_KEY, JSON.stringify(map));
+  } catch {
+    // Non-blocking
+  }
+}
+
 export async function customerSendPhoneOtp({ mode = 'signup', phone, fullName, email }) {
   const norm = normalizePhoneNumber(phone);
   if (norm.replace(/\D/g, '').length < 8) {
-    throw new Error('Enter a valid phone number with country code (e.g. +919876543210).');
+    throw new Error('Enter a valid phone number with country code (e.g. +919007773712).');
   }
 
-  // 1. In Vite local dev, deliver real 6-digit OTP via Gmail SMTP / Resend cleanly
-  if (import.meta.env.DEV) {
-    const resp = await fetch('/__customer-otp/send', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode, phone: norm, fullName, email }),
-    });
-    const out = await resp.json().catch(() => ({}));
-    if (!resp.ok || !out?.success) {
-      const err = new Error(out?.message || 'Unable to send OTP code.');
-      err.code = out?.code || 'OTP_ERROR';
-      throw err;
-    }
-    return {
-      success: true,
-      mode: 'email-otp',
-      phone: out.phone,
-      maskedEmail: out.maskedEmail,
-      message: out.message || `Verification code sent to ${out.maskedEmail}.`,
-    };
+  const remembered = getRememberedProfileByPhone(norm);
+  const resolvedEmail = String(email || remembered?.email || '').trim();
+  const resolvedName = String(fullName || remembered?.fullName || '').trim();
+
+  if (!resolvedEmail || !resolvedEmail.includes('@')) {
+    throw new Error('Please enter your email address so we can send your 6-digit OTP.');
   }
 
-  // 2. Production: native Supabase Phone SMS Auth (when Twilio provider is enabled)
-  if (isSupabaseConfigured && supabase) {
-    const { error } = await supabase.auth.signInWithOtp({
-      phone: norm,
-      options: {
-        data: {
-          full_name: String(fullName || '').trim(),
-          email: String(email || '').trim(),
-        },
-      },
-    });
-    if (!error) {
-      return {
-        success: true,
-        mode: 'supabase-sms',
-        phone: norm,
-        message: `SMS verification code sent to ${norm}.`,
-      };
-    }
-    throw new Error(error.message);
+  const resp = await fetch('/api/customer-otp/send', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode, phone: norm, fullName: resolvedName, email: resolvedEmail }),
+  });
+  const out = await resp.json().catch(() => ({}));
+  if (!resp.ok || !out?.success) {
+    const err = new Error(out?.message || 'Unable to send verification OTP.');
+    err.code = out?.code || 'OTP_ERROR';
+    throw err;
   }
 
-  throw new Error('Phone SMS OTP requires enabling Phone provider (Twilio) in Supabase Authentication.');
+  if (typeof window !== 'undefined' && out.otpToken) {
+    window.sessionStorage.setItem(GUEST_OTP_CHALLENGE_KEY, out.otpToken);
+  }
+
+  return {
+    success: true,
+    mode: 'email-otp',
+    phone: out.phone,
+    maskedEmail: out.maskedEmail,
+    otpToken: out.otpToken,
+    message: out.message || `Verification code sent to ${out.maskedEmail}.`,
+  };
 }
 
-export async function customerVerifyPhoneOtp({ phone, otp, fullName, email }) {
+export async function customerVerifyPhoneOtp({ phone, otp, fullName, email, otpToken }) {
   const norm = normalizePhoneNumber(phone);
   const code = String(otp || '').trim();
   if (!code || code.length < 4) {
     throw new Error('Please enter the 6-digit verification code.');
   }
 
-  // 1. Try Supabase Phone OTP verification first
-  if (isSupabaseConfigured && supabase) {
-    try {
-      const { data, error } = await supabase.auth.verifyOtp({
-        phone: norm,
-        token: code,
-        type: 'sms',
-      });
-      if (!error && data?.user) {
-        const profileRow = {
-          user_id: data.user.id,
-          full_name: String(fullName || data.user.user_metadata?.full_name || 'NIGHTSPACE Guest').trim(),
-          phone: norm,
-          email: String(email || data.user.email || data.user.user_metadata?.email || '').trim() || null,
-          otp_verified: true,
-        };
-        await supabase.from('customer_profiles').upsert([profileRow], { onConflict: 'phone' }).catch(() => {});
-        return { success: true, mode: 'supabase-sms', customer: profileRow };
-      }
-    } catch {
-      // Fall through cleanly to dev OTP verification
-    }
+  const storedToken =
+    otpToken ||
+    (typeof window !== 'undefined' ? window.sessionStorage.getItem(GUEST_OTP_CHALLENGE_KEY) : '') ||
+    '';
+
+  const resp = await fetch('/api/customer-otp/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ otpToken: storedToken, phone: norm, otp: code, fullName, email }),
+  });
+  const out = await resp.json().catch(() => ({}));
+  if (!resp.ok || !out?.success) {
+    throw new Error(out?.message || 'Invalid or expired OTP verification code.');
   }
 
-  // 2. Local dev OTP verification
-  if (import.meta.env.DEV) {
-    const resp = await fetch('/__customer-otp/verify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phone: norm, otp: code, fullName, email }),
-    });
-    const out = await resp.json().catch(() => ({}));
-    if (!resp.ok || !out?.success) {
-      throw new Error(out?.message || 'Invalid OTP verification code.');
-    }
-    if (typeof window !== 'undefined' && out.token) {
-      window.localStorage.setItem(GUEST_TOKEN_KEY, out.token);
-    }
-    return { success: true, mode: 'dev-otp', customer: out.customer };
+  if (typeof window !== 'undefined') {
+    if (out.token) window.localStorage.setItem(GUEST_TOKEN_KEY, out.token);
+    window.sessionStorage.removeItem(GUEST_OTP_CHALLENGE_KEY);
+    if (out.customer) rememberProfile(out.customer);
   }
 
-  throw new Error('Invalid or expired verification code.');
+  return { success: true, mode: 'email-otp', customer: out.customer };
 }
 
 export async function customerGetSession() {
-  if (isSupabaseConfigured && supabase) {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    if (session?.user?.phone) {
-      const { data: prof } = await supabase
-        .from('customer_profiles')
-        .select('*')
-        .eq('user_id', session.user.id)
-        .maybeSingle()
-        .catch(() => ({ data: null }));
-      const { data: ownRes } = await supabase
-        .from('reservations')
-        .select('*')
-        .eq('user_id', session.user.id)
-        .order('created_at', { ascending: false })
-        .catch(() => ({ data: [] }));
-      return {
-        authenticated: true,
-        customer: prof || {
-          id: session.user.id,
-          full_name: session.user.user_metadata?.full_name || 'NIGHTSPACE Guest',
-          phone: session.user.phone,
-          email: session.user.user_metadata?.email || session.user.email || '',
-          otp_verified: true,
-        },
-        bookings: ownRes || [],
-      };
-    }
-  }
-
-  if (import.meta.env.DEV && typeof window !== 'undefined') {
+  if (typeof window !== 'undefined') {
     const token = window.localStorage.getItem(GUEST_TOKEN_KEY);
     if (token) {
-      const resp = await fetch('/__customer-session', {
+      const resp = await fetch('/api/customer-session', {
         headers: { Authorization: `Bearer ${token}` },
-      });
-      const out = await resp.json().catch(() => null);
-      if (out?.authenticated) return out;
+      }).catch(() => null);
+      const out = resp ? await resp.json().catch(() => null) : null;
+      if (out?.authenticated && out.customer) {
+        const localBookings = (() => {
+          try {
+            const all = JSON.parse(window.localStorage.getItem('nightspace_guest_bookings') || '[]');
+            const norm = normalizePhoneNumber(out.customer.phone);
+            return all.filter((b) => normalizePhoneNumber(b.phone) === norm);
+          } catch {
+            return [];
+          }
+        })();
+        return {
+          authenticated: true,
+          customer: out.customer,
+          bookings: out.bookings?.length ? out.bookings : localBookings,
+        };
+      }
       window.localStorage.removeItem(GUEST_TOKEN_KEY);
     }
   }
@@ -882,14 +869,7 @@ export async function customerGetSession() {
 export async function customerLogout() {
   if (typeof window !== 'undefined') {
     window.localStorage.removeItem(GUEST_TOKEN_KEY);
-  }
-  if (isSupabaseConfigured && supabase) {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    if (session?.user?.phone) {
-      await supabase.auth.signOut().catch(() => {});
-    }
+    window.sessionStorage.removeItem(GUEST_OTP_CHALLENGE_KEY);
   }
   return { success: true };
 }
@@ -911,7 +891,7 @@ export async function adminGetCustomers() {
       });
     }
   } catch {
-    // Table may not be migrated yet in live Supabase; fallback seamlessly
+    // Table may not be migrated yet in live Supabase
   }
 
   // 2. Read local dev OTP customers if running under Vite dev server
@@ -933,6 +913,31 @@ export async function adminGetCustomers() {
     } catch {
       // Ignore if unavailable
     }
+  }
+
+  // 3. Derive unique guest accounts from live Supabase reservations so Admin Users always populates in production
+  try {
+    const { data: resRows } = await supabase
+      .from('reservations')
+      .select('full_name, phone, email, created_at')
+      .order('created_at', { ascending: false });
+    if (Array.isArray(resRows)) {
+      resRows.forEach((r) => {
+        const key = normalizePhoneNumber(r.phone);
+        if (key && !byPhone.has(key)) {
+          byPhone.set(key, {
+            id: `res_guest_${key}`,
+            full_name: r.full_name,
+            phone: key,
+            email: r.email || '',
+            otp_verified: true,
+            created_at: r.created_at,
+          });
+        }
+      });
+    }
+  } catch {
+    // Non-blocking
   }
 
   return { success: true, data: Array.from(byPhone.values()) };
