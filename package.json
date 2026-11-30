@@ -1,0 +1,32 @@
+{
+  "name": "nightspace-3d-bar",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "NIGHTSPACE - Futuristic 3D Bar, Pub & Nightlife Club Website",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "build:public": "vite build --mode public",
+    "build:admin": "vite build --mode admin",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@react-three/drei": "^9.114.3",
+    "@react-three/fiber": "^8.17.10",
+    "@supabase/supabase-js": "^2.119.2",
+    "framer-motion": "^11.11.17",
+    "gsap": "^3.12.5",
+    "lenis": "^1.1.16",
+    "lucide-react": "^0.454.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "three": "^0.169.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.0",
+    "@vitejs/plugin-react": "^4.3.3",
+    "tailwindcss": "^4.0.0",
+    "vite": "^5.4.11"
+  }
+}

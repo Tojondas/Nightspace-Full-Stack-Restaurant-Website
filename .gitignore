@@ -1,0 +1,9 @@
+node_modules
+dist
+dist-public
+dist-admin
+server/.data
+.env
+.env.local
+.env.*.local
+*.log
